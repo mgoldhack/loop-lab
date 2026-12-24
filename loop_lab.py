@@ -13,7 +13,7 @@ Quick start:
 Then open http://localhost:8765 in your browser.
 
 Paths are configurable via environment variables (all optional):
-    LOOP_LAB_MAGENTA_HOME   magenta-rt-v2 dir   (default ~/Documents/Magenta/magenta-rt-v2)
+    LOOP_LAB_MAGENTA_HOME   magenta-rt dir       (default: found under ~/Documents/Magenta)
     LOOP_LAB_KEEPERS        where saved loops go (default ~/Music/Loop Lab)
     LOOP_LAB_PORT           server port          (default 8765)
 """
@@ -41,9 +41,26 @@ except Exception:
 
 # ---------------------------------------------------------------- paths
 
-MAGENTA_DIR = Path(os.environ.get(
-    "LOOP_LAB_MAGENTA_HOME",
-    str(Path.home() / "Documents" / "Magenta" / "magenta-rt-v2")))
+def find_magenta_dir():
+    """The magenta-rt folder that holds the loop library. magenta-rt 3 uses
+    magenta-rt-v3 and 2.x uses magenta-rt-v2, so an existing library wins:
+    upgrading must not make old loops disappear."""
+    env = os.environ.get("LOOP_LAB_MAGENTA_HOME")
+    if env:
+        return Path(env).expanduser()
+    base = Path(os.environ.get("MAGENTA_HOME")
+                or Path.home() / "Documents" / "Magenta")
+    dirs = [base / "magenta-rt-v3", base / "magenta-rt-v2"]
+    for d in dirs:
+        if (d / "outputs" / "loop-lab" / "manifest.json").exists():
+            return d
+    for d in dirs:
+        if d.exists():
+            return d
+    return dirs[0]
+
+
+MAGENTA_DIR = find_magenta_dir()
 OUTPUTS_DIR = MAGENTA_DIR / "outputs"
 LIBRARY_DIR = OUTPUTS_DIR / "loop-lab"
 MANIFEST = LIBRARY_DIR / "manifest.json"
@@ -184,10 +201,18 @@ def normalize_file(path, target_rms_db=-18.0, peak_db=-1.0):
         pass
 
 
+def find_output(stdout, model):
+    """The WAV mrt just wrote. Its folder and filename differ between versions,
+    but every version prints "Saved to <path> (<n>s of audio)"."""
+    printed = re.findall(r"^Saved to (.+\.wav) \(", stdout or "", re.M)
+    if printed:
+        return Path(printed[-1])
+    return OUTPUTS_DIR / f"output_audio_mlx_{model}.wav"
+
+
 def run_generation(prompt, model, duration, top_k, temps):
     """Worker thread: run mrt once per temperature, harvest each file."""
     global status
-    src = OUTPUTS_DIR / f"output_audio_mlx_{model}.wav"
     slug = slugify(prompt)
     manifest = load_manifest()
 
@@ -216,6 +241,7 @@ def run_generation(prompt, model, duration, top_k, temps):
                 status.update(busy=False, error="Generation timed out.")
             return
 
+        src = find_output(result.stdout, model)
         if result.returncode != 0 or not src.exists():
             err = (result.stderr or result.stdout or "").strip()[-400:]
             with state_lock:
