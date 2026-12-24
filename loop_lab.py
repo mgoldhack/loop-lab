@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Loop Lab — a local web interface for Magenta RealTime 2 (MLX) loop generation.
+Loop Lab — a local web interface for generating audio loops.
 
-An unofficial front-end for Google's Magenta RealTime. It shells out to the
-`mrt mlx generate` command, so you must have magenta-rt installed and its
-models downloaded first (see the README). Apple Silicon Mac required.
+An unofficial front-end for Google's Magenta RealTime and Stability AI's Stable
+Audio 3. It shells out to their own commands (`mrt mlx generate` and `sa3`), so
+install at least one of them first (see the README). Apple Silicon Mac required.
 
 Quick start:
     source /path/to/your/magenta-venv/bin/activate
@@ -14,6 +14,7 @@ Then open http://localhost:8765 in your browser.
 
 Paths are configurable via environment variables (all optional):
     LOOP_LAB_MAGENTA_HOME   magenta-rt dir       (default: found under ~/Documents/Magenta)
+    LOOP_LAB_SA3            Stable Audio's sa3   (default ~/stable-audio-3/optimized/mlx/sa3)
     LOOP_LAB_KEEPERS        where saved loops go (default ~/Music/Loop Lab)
     LOOP_LAB_PORT           server port          (default 8765)
 """
@@ -61,12 +62,33 @@ def find_magenta_dir():
 
 
 MAGENTA_DIR = find_magenta_dir()
-OUTPUTS_DIR = MAGENTA_DIR / "outputs"
+OUTPUTS_DIR = MAGENTA_DIR.absolute() / "outputs"
 LIBRARY_DIR = OUTPUTS_DIR / "loop-lab"
 MANIFEST = LIBRARY_DIR / "manifest.json"
 PORT = int(os.environ.get("LOOP_LAB_PORT", "8765"))
 
 LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+
+SA3 = Path(os.environ.get("LOOP_LAB_SA3")
+           or "~/stable-audio-3/optimized/mlx/sa3").expanduser().absolute()
+if SA3.is_dir():
+    SA3 = SA3 / "sa3"
+
+# In menu order; the page starts on the first one that is installed.
+MODELS = {
+    "sa3_small": {"engine": "sa3", "label": "stable audio 3 small · fast",
+                  "args": ["--dit", "sm-music", "--decoder", "same-s"]},
+    "sa3_medium": {"engine": "sa3", "label": "stable audio 3 medium · quality",
+                   "args": ["--dit", "medium", "--decoder", "same-l"]},
+    "mrt2_small": {"engine": "mrt", "label": "mrt2_small · fast"},
+    "mrt2_base": {"engine": "mrt", "label": "mrt2_base · quality"},
+}
+
+
+def installed(engine):
+    if engine == "sa3":
+        return SA3.exists() and (SA3.parent / ".venv").exists()
+    return shutil.which("mrt") is not None
 
 
 def trash_file(path):
@@ -132,15 +154,25 @@ def save_manifest(m):
 
 
 # ---------------------------------------------------------------- mapping
-# All four UI controls are 1-10. These map them onto the real mrt flags.
+# Faders send real units directly.
 
 def map_settings(data):
-    """Faders now send real units directly: clips, seconds, temperature, top-k."""
+    """Magenta: clips, seconds, temperature, top-k."""
     outputs = max(1, min(10, int(data.get("outputs", 4))))
     duration = max(1.0, min(30.0, float(data.get("duration", 8))))
     base_temp = max(0.60, min(1.60, float(data.get("temperature", 1.05))))
     top_k = max(10, min(300, int(data.get("top_k", 130))))
     return outputs, duration, base_temp, top_k
+
+
+def map_tempo(data):
+    """Stable Audio: (seconds, bpm, bars). With a tempo, the length is exactly
+    that many 4/4 bars; without one, bpm and bars are None."""
+    if not data.get("bpm"):
+        return max(1.0, min(30.0, float(data.get("duration", 8)))), None, None
+    bpm = max(60, min(200, int(data["bpm"])))
+    bars = max(1, min(16, int(data.get("bars", 4))))
+    return bars * 4 * 60 / bpm, bpm, bars
 
 
 def spread_temps(base, n, avoid=None, around=None):
@@ -210,69 +242,110 @@ def find_output(stdout, model):
     return OUTPUTS_DIR / f"output_audio_mlx_{model}.wav"
 
 
-def run_generation(prompt, model, duration, top_k, temps):
-    """Worker thread: run mrt once per temperature, harvest each file."""
-    global status
-    slug = slugify(prompt)
+def mrt_jobs(prompt, model, data):
+    """One mrt command per clip, each at its own temperature."""
+    outputs, duration, base_temp, top_k = map_settings(data)
+    return [{
+        "cmd": ["mrt", "mlx", "generate",
+                "--prompt", prompt,
+                "--model", model,
+                "--duration", str(duration),
+                "--temperature", str(temp),
+                "--top-k", str(top_k)],
+        "note": f"temp {temp}", "tag": f"t{temp}",
+        "clip": {"prompt": prompt, "duration": duration, "temp": temp, "top_k": top_k},
+    } for temp in spread_temps(base_temp, outputs)]
+
+
+BPM_TEXT = re.compile(r"[\s,]*\b\d{2,3}\s*bpm\b", re.I)
+
+
+def sa3_jobs(prompt, model, data):
+    """One sa3 command per clip, each with its own seed."""
+    outputs = max(1, min(10, int(data.get("outputs", 4))))
+    duration, bpm, bars = map_tempo(data)
+    negative = (data.get("negative") or "").strip()
+    full = prompt
+    if bpm:                              # the fader is the only tempo
+        prompt = BPM_TEXT.sub("", prompt).strip(" ,") or "loop"
+        full = f"{prompt} {bpm} BPM"
+    jobs = []
+    for seed in random.sample(range(2 ** 31 - 1), outputs):
+        cmd = [str(SA3), *MODELS[model]["args"],
+               "--prompt=" + full,
+               "--seconds", repr(duration),
+               "--seed", str(seed),
+               "--out", str(OUTPUTS_DIR / "output_audio_sa3.wav")]
+        if negative:                     # sa3 ignores it at the default --cfg 1
+            cmd += ["--negative-prompt=" + negative, "--cfg", "3.0"]
+        jobs.append({
+            "cmd": cmd, "note": f"seed {seed}",
+            "tag": (f"{bpm}bpm_" if bpm else "") + f"s{seed}",
+            "clip": {"prompt": prompt, "duration": duration, "seed": seed,
+                     "bpm": bpm, "bars": bars, "negative": negative},
+        })
+    return jobs
+
+
+def run_generation(prompt, model, jobs):
+    """Worker thread: run the model once per clip, harvest each file."""
+    engine = MODELS[model]["engine"]
+    slug = slugify(BPM_TEXT.sub("", prompt))
     manifest = load_manifest()
 
-    for i, temp in enumerate(temps):
+    for i, job in enumerate(jobs):
         with state_lock:
-            status.update(done=i, total=len(temps),
-                          message=f"Generating {i + 1}/{len(temps)} (temp {temp})")
-        cmd = [
-            "mrt", "mlx", "generate",
-            "--prompt", prompt,
-            "--model", model,
-            "--duration", str(duration),
-            "--temperature", str(temp),
-            "--top-k", str(top_k),
-        ]
+            status.update(done=i, total=len(jobs),
+                          message=f"Generating {i + 1}/{len(jobs)} ({job['note']})")
+        if engine == "sa3":
+            (OUTPUTS_DIR / "output_audio_sa3.wav").unlink(missing_ok=True)
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True,
-                                    timeout=1800)
+            result = subprocess.run(job["cmd"], capture_output=True, text=True,
+                                    stdin=subprocess.DEVNULL, timeout=1800)
         except FileNotFoundError:
             with state_lock:
-                status.update(busy=False, error="`mrt` not found — start Loop "
-                              "Lab from a terminal with your venv activated.")
+                status.update(busy=False, error=NOT_INSTALLED[engine])
             return
         except subprocess.TimeoutExpired:
             with state_lock:
                 status.update(busy=False, error="Generation timed out.")
             return
 
-        src = find_output(result.stdout, model)
+        src = (OUTPUTS_DIR / "output_audio_sa3.wav" if engine == "sa3"
+               else find_output(result.stdout, model))
         if result.returncode != 0 or not src.exists():
             err = (result.stderr or result.stdout or "").strip()[-400:]
             with state_lock:
                 status.update(busy=False,
-                              error=f"mrt failed on clip {i + 1}: {err}")
+                              error=f"{engine} failed on clip {i + 1}: {err}")
             return
 
-        name = f"{slug}_{int(time.time())}_{i + 1}_t{temp}.wav"
+        name = f"{slug}_{int(time.time())}_{i + 1}_{job['tag']}.wav"
         shutil.move(str(src), str(LIBRARY_DIR / name))
         normalize_file(LIBRARY_DIR / name)
         manifest["clips"].append({
-            "file": name, "prompt": prompt, "model": model,
-            "duration": duration, "temp": temp, "top_k": top_k,
-            "created": time.time(),
+            "file": name, "model": model, **job["clip"], "created": time.time(),
         })
         save_manifest(manifest)
 
     with state_lock:
-        status.update(busy=False, done=len(temps),
-                      message=f"Done — {len(temps)} clips ready", error="")
+        status.update(busy=False, done=len(jobs),
+                      message=f"Done — {len(jobs)} clips ready", error="")
 
 
-def start_worker(prompt, model, duration, top_k, temps):
-    global status
+NOT_INSTALLED = {
+    "mrt": "`mrt` not found — start Loop Lab from a terminal with your venv activated.",
+    "sa3": "Stable Audio 3 isn't installed — see the README.",
+}
+
+
+def start_worker(prompt, model, jobs):
     with state_lock:
         if status["busy"]:
             return False
-        status.update(busy=True, done=0, total=len(temps),
+        status.update(busy=True, done=0, total=len(jobs),
                       message="Starting…", error="")
-    t = threading.Thread(target=run_generation,
-                         args=(prompt, model, duration, top_k, temps),
+    t = threading.Thread(target=run_generation, args=(prompt, model, jobs),
                          daemon=True)
     t.start()
     return True
@@ -287,11 +360,22 @@ def api_generate():
     if not prompt:
         return jsonify(error="Type a prompt first."), 400
     model = data.get("model", "mrt2_small")
-    outputs, duration, base_temp, top_k = map_settings(data)
-    temps = spread_temps(base_temp, outputs)
-    if not start_worker(prompt, model, duration, top_k, temps):
+    if model not in MODELS:
+        return jsonify(error="Unknown model."), 400
+    engine = MODELS[model]["engine"]
+    if not installed(engine):
+        return jsonify(error=NOT_INSTALLED[engine]), 400
+    jobs = (sa3_jobs if engine == "sa3" else mrt_jobs)(prompt, model, data)
+    if not start_worker(prompt, model, jobs):
         return jsonify(error="Already generating — wait for the batch."), 409
-    return jsonify(ok=True, temps=temps, duration=duration, top_k=top_k)
+    return jsonify(ok=True, clips=[job["clip"] for job in jobs])
+
+
+@app.get("/api/models")
+def api_models():
+    return jsonify(models=[
+        {"id": k, "label": m["label"], "engine": m["engine"],
+         "installed": installed(m["engine"])} for k, m in MODELS.items()])
 
 
 @app.get("/api/status")
@@ -427,6 +511,20 @@ PAGE = r"""<!doctype html>
   .fader .val em{font-style:normal;font-size:10px;letter-spacing:.1em;
          color:var(--dim)}
   input[type=range]{width:100%;accent-color:var(--mag)}
+  [hidden]{display:none!important}
+  .bank.three{grid-template-columns:repeat(3,1fr)}
+  .fader label.tempo{display:flex;justify-content:center;align-items:center;
+         gap:6px;cursor:pointer}
+  .fader label.tempo input{width:12px;height:12px;margin:0}
+  .fader.off input[type=range]{opacity:.35}
+  .fader.off .val{color:var(--dim)}
+  #f-negative{display:flex;align-items:center;gap:12px;margin-top:14px;
+         font-family:var(--mono);font-size:11px;color:var(--dim);white-space:nowrap}
+  #negative{flex:1;min-width:0;background:var(--panel2);
+         border:1px solid var(--line);border-radius:8px;color:#f7f6f3;
+         font:13px var(--sans);padding:9px 14px;outline:none}
+  #negative:focus{border-color:var(--mag)}
+  #negative::placeholder{color:var(--dim)}
 
   .modeline{display:flex;justify-content:space-between;align-items:center;
             margin-top:14px;font-family:var(--mono);font-size:11px;
@@ -464,7 +562,7 @@ PAGE = r"""<!doctype html>
         background:var(--amber);box-shadow:0 0 6px var(--amber);
         pointer-events:none;transition:left .05s linear}
   .meta{flex:none;text-align:right;font-family:var(--mono);font-size:10px;
-        color:var(--dim);line-height:1.5}
+        color:var(--dim);line-height:1.5;white-space:pre-line}
   .clip button.del{flex:none;width:30px;height:30px;border-radius:6px;
         background:transparent;color:var(--dim);font-size:15px}
   .clip button.del:hover{color:var(--red);background:#c25b4e22}
@@ -513,7 +611,7 @@ PAGE = r"""<!doctype html>
 <div class="wrap">
   <header>
     <h1>L<span class="o">O</span>OP LAB</h1>
-    <span class="sub">magenta rt2 · local</span>
+    <span class="sub">stable audio 3 + magenta rt2 · local</span>
   </header>
 
   <div class="console">
@@ -523,27 +621,34 @@ PAGE = r"""<!doctype html>
       <button id="go">Generate</button>
     </div>
 
-    <div class="bank">
+    <div class="bank" id="bank">
       <div class="fader"><label>OUTPUTS</label>
         <input type="range" id="outputs" min="1" max="10" value="4">
         <div class="val"><span id="outputs-v">4</span> <em>clips</em></div></div>
-      <div class="fader"><label>LENGTH</label>
+      <div class="fader" id="f-bars" hidden><label>LENGTH</label>
+        <input type="range" id="bars" min="1" max="16" value="4">
+        <div class="val"><span id="bars-v">4</span> <em id="bars-s"></em></div></div>
+      <div class="fader" id="f-duration"><label>LENGTH</label>
         <input type="range" id="duration" min="2" max="20" step="1" value="8">
         <div class="val"><span id="duration-v">8</span> <em>seconds</em></div></div>
-      <div class="fader"><label>RANDOMNESS</label>
+      <div class="fader" id="f-bpm" hidden>
+        <label class="tempo"><input type="checkbox" id="tempo" checked> BPM</label>
+        <input type="range" id="bpm" min="60" max="200" value="120" aria-label="BPM">
+        <div class="val"><span id="bpm-v">120</span> <em id="bpm-u">bpm</em></div></div>
+      <div class="fader" id="f-temperature"><label>RANDOMNESS</label>
         <input type="range" id="temperature" min="0.6" max="1.6" step="0.05" value="1.05">
         <div class="val"><span id="temperature-v">1.05</span> <em>temp</em></div></div>
-      <div class="fader"><label>COMPLEXITY</label>
+      <div class="fader" id="f-top_k"><label>COMPLEXITY</label>
         <input type="range" id="top_k" min="20" max="280" step="10" value="130">
         <div class="val"><span id="top_k-v">130</span> <em>top-k</em></div></div>
     </div>
 
+    <label id="f-negative" hidden>leave out
+      <input id="negative" autocomplete="off" placeholder="e.g. vocals, vinyl crackle"></label>
+
     <div class="modeline">
       <span>model
-        <select id="model">
-          <option value="mrt2_small">mrt2_small · fast</option>
-          <option value="mrt2_base">mrt2_base · quality</option>
-        </select>
+        <select id="model" aria-label="Model"></select>
       </span>
       <span id="eta"></span>
     </div>
@@ -555,9 +660,11 @@ PAGE = r"""<!doctype html>
       <h4>THE FADERS</h4>
       <ul>
         <li><b>Outputs</b> — how many variations you get in one batch.</li>
-        <li><b>Length</b> — clip length in seconds.</li>
-        <li><b>Randomness</b> — higher wanders further from the obvious take; lower stays safe and repeatable.</li>
-        <li><b>Complexity</b> — higher is busier, more ideas at once; lower is sparser and steadier.</li>
+        <li><b>Length</b> — in bars when a tempo is set, otherwise in seconds.</li>
+        <li><b>BPM</b> (Stable Audio) — sets the tempo and cuts each clip to whole 4/4 bars. Untick it for textures and ambience.</li>
+        <li><b>Leave out</b> (Stable Audio) — sounds to steer away from. It helps, but it's not a guarantee.</li>
+        <li><b>Randomness</b> (Magenta) — higher wanders further from the obvious take; lower stays safe and repeatable.</li>
+        <li><b>Complexity</b> (Magenta) — higher is busier, more ideas at once; lower is sparser and steadier.</li>
       </ul>
       <h4>WRITING PROMPTS</h4>
       <ul>
@@ -590,7 +697,8 @@ PAGE = r"""<!doctype html>
 
 <script>
 const $ = id => document.getElementById(id);
-const sliders = ["outputs","duration","temperature","top_k"];
+const sliders = ["outputs","duration","temperature","top_k","bars","bpm"];
+const engines = {};   // model id -> "sa3" | "mrt"
 let audioCtx, currentAudio = null, currentBtn = null, currentFile = null, raf = null;
 
 function startPlayhead(ph, dur){
@@ -608,10 +716,61 @@ sliders.forEach(s => $(s).addEventListener("input", () => {
   $(s+"-v").textContent = $(s).value;
 }));
 
+const isSA = () => engines[$("model").value] === "sa3";
+const BPM_TEXT = /\b(\d{2,3})(\s*bpm)\b/i;
+
+// Show only the controls the chosen model understands.
+function layout(){
+  const sa = isSA(), tempo = sa && $("tempo").checked;
+  $("bank").classList.toggle("three", sa);
+  $("f-bpm").hidden = $("f-negative").hidden = !sa;
+  $("f-bars").hidden = !tempo; $("f-duration").hidden = tempo;
+  $("f-temperature").hidden = $("f-top_k").hidden = sa;
+  $("bpm").disabled = !tempo; $("f-bpm").classList.toggle("off", !tempo);
+  $("bpm-v").textContent = tempo ? $("bpm").value : "free";
+  $("bpm-u").textContent = tempo ? "bpm" : "";
+  const n = +$("bars").value;
+  $("bars-s").textContent = `bar${n>1?"s":""} · ${(n*240/$("bpm").value).toFixed(1)}s`;
+}
+$("bars").addEventListener("input", layout);
+$("tempo").addEventListener("change", layout);
+$("bpm").addEventListener("input", () => {     // keep a tempo typed in the prompt in step
+  $("prompt").value = $("prompt").value.replace(BPM_TEXT, $("bpm").value + "$2");
+  layout();
+});
+function readTempo(){
+  const m = isSA() && $("prompt").value.match(BPM_TEXT);
+  if (m && +m[1] >= 60 && +m[1] <= 200){ $("tempo").checked = true; $("bpm").value = m[1]; }
+  layout();
+}
+$("prompt").addEventListener("input", readTempo);
+$("model").addEventListener("change", () => {
+  try { localStorage.setItem("loop-lab-model", $("model").value); } catch(e){}
+  readTempo();
+});
+
+async function loadModels(){
+  const { models } = await (await fetch("/api/models")).json();
+  let last = null;
+  try { last = localStorage.getItem("loop-lab-model"); } catch(e){}
+  for (const m of models){
+    engines[m.id] = m.engine;
+    const o = new Option(m.label + (m.installed ? "" : " (not installed)"), m.id);
+    o.disabled = !m.installed;
+    $("model").add(o);
+  }
+  const usable = models.filter(m => m.installed);
+  const pick = usable.find(m => m.id === last) || usable[0] || models[0];
+  $("model").value = pick.id;
+  layout();
+}
+
 async function generate(){
   const body = { prompt: $("prompt").value, model: $("model").value,
-    outputs:+$("outputs").value, duration:+$("duration").value,
-    temperature:+$("temperature").value, top_k:+$("top_k").value };
+    outputs:+$("outputs").value, duration:+$("duration").value };
+  if (isSA()) Object.assign(body, { negative: $("negative").value,
+    bpm: $("tempo").checked ? +$("bpm").value : null, bars:+$("bars").value });
+  else Object.assign(body, { temperature:+$("temperature").value, top_k:+$("top_k").value });
   const r = await fetch("/api/generate", {method:"POST",
     headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
   const j = await r.json();
@@ -756,7 +915,10 @@ function clipRow(c){
   const ph = document.createElement("div"); ph.className = "playhead";
   wave.append(cv, sel, ph);
   const meta = document.createElement("div"); meta.className = "meta";
-  meta.innerHTML = `${c.prompt.slice(0,28)}<br>t ${c.temp} · k ${c.top_k} · ${c.duration|0}s`;
+  const info = c.bpm ? `${c.bpm} bpm · ${c.bars} bar${c.bars>1?"s":""}`
+    : c.seed !== undefined ? `free · ${c.duration|0}s`
+    : `t ${c.temp} · k ${c.top_k} · ${c.duration|0}s`;
+  meta.textContent = `${c.prompt.slice(0,28)}\n${info}`;
   const tick = document.createElement("div"); tick.className = "tick";
   tick.textContent = c.saved ? "✓" : "";
   tick.title = c.saved ? "saved to keepers" : "";
@@ -860,7 +1022,7 @@ async function drawWave(canvas, url){
   }catch(e){ /* leave canvas blank on decode failure */ }
 }
 
-loadClips(); poll();
+loadModels(); loadClips(); poll();
 </script>
 </body>
 </html>"""
@@ -874,13 +1036,8 @@ def index():
 if __name__ == "__main__":
     print(f"\n  Loop Lab → http://localhost:{PORT}")
     print(f"  Keepers  → {pretty_path(KEEPERS_DIR)}")
-    if shutil.which("mrt") is None:
-        print("\n  WARNING: `mrt` is not on your PATH.")
-        print("  Activate the virtualenv where you installed magenta-rt first,")
-        print("  then restart. See the README for setup.")
-    elif not OUTPUTS_DIR.exists():
-        print(f"\n  WARNING: no model output folder at {pretty_path(MAGENTA_DIR)}.")
-        print("  Run `mrt models init` then `mrt models download`, or set")
-        print("  LOOP_LAB_MAGENTA_HOME to your install. See the README.")
+    if not installed("mrt") and not installed("sa3"):
+        print("\n  WARNING: no model found. If you use Magenta, activate the virtualenv")
+        print("  where you installed magenta-rt, then restart. See the README for setup.")
     print()
     app.run(host="127.0.0.1", port=PORT, debug=False)

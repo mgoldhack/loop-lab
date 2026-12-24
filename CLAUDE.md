@@ -2,11 +2,11 @@
 
 ## Overview
 A small local web interface for generating and curating short audio loops with
-Magenta RealTime 2 (`mrt`) on Apple Silicon. Type a prompt, pull four faders
-(Outputs / Length / Randomness / Complexity), generate a batch of variations,
-audition them in-browser, keep the good ones, bin the rest. Unofficial
-third-party front-end over Google's `mrt` CLI — does not bundle or modify
-Magenta itself.
+Stable Audio 3 (`sa3`) or Magenta RealTime 2 (`mrt`) on Apple Silicon. Type a
+prompt, set the faders (Magenta: Outputs / Length / Randomness / Complexity;
+Stable Audio: Outputs / Length in bars / BPM, plus a "leave out" box), generate a
+batch of variations, audition them in-browser, keep the good ones, bin the rest.
+Unofficial third-party front-end over both CLIs — does not bundle or modify them.
 
 ## Key files
 - `loop_lab.py` — the entire app (local web server + generation logic)
@@ -18,7 +18,7 @@ Magenta itself.
   live in `~/ScreenKiteWorkspace/loop-lab-cards/`
 
 ## Critical rules
-- **Unofficial / not affiliated with Google.** Keep that framing in any
+- **Unofficial / not affiliated with Google or Stability AI.** Keep that framing in any
   user-facing copy. Don't imply endorsement.
 - Generated audio (`*.wav`), `outputs/`, and `manifest.json` are gitignored —
   they are artifacts, not source. Don't commit them.
@@ -28,8 +28,8 @@ Magenta itself.
 ## Workflow
 - Run the app: see `README.md` (needs magenta-rt installed + models downloaded
   in a Python 3.12 venv; `mrt models download`).
-- Loops are generated per-prompt at varied temperature so a batch actually
-  differs (the model uses a fixed seed).
+- Magenta loops are generated at varied temperature so a batch actually differs
+  (the model uses a fixed seed). Stable Audio loops each get their own seed.
 - Demo video editing is done in ScreenKite (see SESSION_LOG for the promo-card
   work and the trailing-overlay limitation). Captions were added *outside*
   ScreenKite via headless-Chrome PNGs + `ffmpeg overlay` (this ffmpeg has no
