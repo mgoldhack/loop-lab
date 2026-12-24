@@ -70,6 +70,31 @@ shutil.move(src, dst)
 print(r.stdout.replace(src, dst))
 '''
 
+# Stand-in for Stable Audio's `sa3`, equally strict. Also logs what it was asked.
+FAKE_SA3 = r'''
+import argparse, array, json, math, os, sys, time, wave
+p = argparse.ArgumentParser(allow_abbrev=False)
+p.add_argument("--dit", choices=["sm-music", "medium"], required=True)
+p.add_argument("--decoder", choices=["same-s", "same-l"], required=True)
+p.add_argument("--prompt", required=True); p.add_argument("--out", required=True)
+p.add_argument("--seconds", type=float, required=True)
+p.add_argument("--seed", type=int, required=True)
+p.add_argument("--negative-prompt"); p.add_argument("--cfg", type=float, default=1.0)
+a = p.parse_args()
+with open(os.environ["VERIFY_SA3_LOG"], "a") as f:
+    f.write(json.dumps(vars(a)) + "\n")
+if a.prompt.startswith("verify-fail"):
+    sys.exit("deliberate failure")
+time.sleep(0.4)
+sr, buf = 44100, array.array("h")
+for i in range(round(sr * a.seconds)):
+    v = int(1500 * math.sin(2 * math.pi * (100 + a.seed % 900) * i / sr))
+    buf.extend((v, v))
+with wave.open(a.out, "wb") as w:
+    w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr)
+    w.writeframes(buf.tobytes())
+'''
+
 failures = 0
 
 
@@ -118,14 +143,29 @@ def levels(info, raw):
 
 def run_checks(base, box, lib, args):
     keep, trash = box / "keepers", box / "home/.Trash"
-    count, secs, limit = (2, 2, 1800) if args.real else (3, 2, 60)
-    gen = {"prompt": "techno drum loop", "model": args.model, "outputs": count,
-           "duration": secs, "temperature": 1.05, "top_k": 130}
+    sa3 = args.model.startswith("sa3")
+    count, limit = (2, 1800) if args.real else (3, 60)
+    gen = {"prompt": "techno drum loop", "model": args.model, "outputs": count}
+    if sa3:   # the prompt's tempo must lose to the fader's
+        gen.update(prompt="techno drum loop, 90 BPM", bpm=140, bars=2, negative="vocals")
+        secs, slack = 2 * 4 * 60 / 140, 0.0001
+    else:
+        gen.update(duration=2, temperature=1.05, top_k=130)
+        secs, slack = 2, 0.25
 
     code, page = call(base, "GET", "/")
     check("page loads", code == 200 and b"/api/generate" in page, code)
     code, _ = call(base, "POST", "/api/generate", {"prompt": "  "})
     check("empty prompt is refused", code == 400, code)
+
+    code, _ = call(base, "POST", "/api/generate", dict(gen, model="nope"))
+    check("unknown model is refused", code == 400, code)
+    if not args.real:
+        absent = "mrt2_small" if sa3 else "sa3_small"
+        shown = {m["id"]: m["installed"] for m in json.loads(call(base, "GET", "/api/models")[1])["models"]}
+        check("menu shows what is installed", shown[args.model] and not shown[absent], shown)
+        code, _ = call(base, "POST", "/api/generate", dict(gen, model=absent))
+        check("a model that isn't installed is refused", code == 400, code)
 
     code, _ = call(base, "POST", "/api/generate", gen)
     check("generation starts", code == 200, code)
@@ -139,13 +179,15 @@ def run_checks(base, box, lib, args):
     if not check(f"{count} clips listed", len(clips) == count, len(clips)):
         return
     names = [c["file"] for c in clips]
-    check("each clip has its own temperature", len({c["temp"] for c in clips}) == count)
+    key = "seed" if sa3 else "temp"
+    check(f"each clip has its own {key}", len({c[key] for c in clips}) == count)
     audio = {n: read_wav(lib / n) for n in names}
     check("each clip's audio is different",
           len({hashlib.sha256(raw).digest() for _, raw in audio.values()}) == count)
     for n, (info, raw) in audio.items():
         got = info[3] / info[2]
-        check(f"length is about {secs}s", abs(got - secs) < 0.25, f"{n}: {got:.2f}s")
+        check("length is exactly 2 bars at 140 BPM" if sa3 else f"length is about {secs}s",
+              abs(got - secs) < slack, f"{n}: {got:.4f}s")
         if info[1] != 2:
             check("clip is 16-bit", False, f"{n}: {info[1] * 8}-bit")
             continue
@@ -185,17 +227,31 @@ def run_checks(base, box, lib, args):
     if not args.real:
         call(base, "POST", "/api/generate", dict(gen, prompt="verify-fail"))
         st = wait_idle(base, 30)
-        check("an mrt failure is reported", not st["busy"] and "deliberate failure" in st["error"], st)
+        check("a model failure is reported", not st["busy"] and "deliberate failure" in st["error"], st)
         call(base, "POST", "/api/generate", dict(gen, outputs=1))
         st = wait_idle(base, 30)
         check("generation recovers after a failure", not st["busy"] and not st["error"], st)
 
 
+    if sa3 and not args.real:
+        calls = [json.loads(x) for x in (box / "sa3.log").read_text().splitlines()]
+        check("tempo is in the prompt once", calls[0]["prompt"] == "techno drum loop 140 BPM", calls[0])
+        check("leave-out text is passed with guidance on",
+              calls[0]["negative_prompt"] == "vocals" and calls[0]["cfg"] > 1, calls[0])
+        call(base, "POST", "/api/generate", {"prompt": "-rain on tin, 90 BPM", "model": "sa3_medium",
+                                             "outputs": 1, "bpm": None, "duration": 3})
+        st = wait_idle(base, 30)
+        last = json.loads((box / "sa3.log").read_text().splitlines()[-1])
+        check("without a tempo, the prompt and seconds are used as given", not st["error"]
+              and (last["prompt"], last["seconds"], last["cfg"]) == ("-rain on tin, 90 BPM", 3.0, 1.0), last)
+        check("medium uses the medium model", (last["dit"], last["decoder"]) == ("medium", "same-l"), last)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--real", action="store_true", help="use the real mrt model")
+    p.add_argument("--real", action="store_true", help="use the real model")
     p.add_argument("--serve", action="store_true", help="keep the sandbox app running for a browser")
-    p.add_argument("--model", default="mrt2_small")
+    p.add_argument("--model", default="mrt2_small", help="for --real: mrt2_small, mrt2_base, sa3_small or sa3_medium")
     args = p.parse_args()
 
     missing = []
@@ -210,17 +266,37 @@ def main():
 
     # Being stopped in the background should clean up like Ctrl+C does.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    if args.real and not shutil.which("mrt"):
-        sys.exit("`mrt` is not on PATH. Activate the magenta-rt venv first.")
-    layouts = ["3.0.0, new install"] if args.real or args.serve else list(LAYOUTS)
-    for layout in layouts:
-        if not args.serve:
-            print("\n== " + ("real mrt" if args.real else f"fake mrt, laid out like {layout}"))
-        run_sandbox(layout, args)
+    if args.real:
+        if args.model.startswith("sa3") and not real_sa3().exists():
+            sys.exit(f"Stable Audio's `sa3` is not at {real_sa3()}. See the README, or set LOOP_LAB_SA3.")
+        if args.model.startswith("mrt") and not shutil.which("mrt"):
+            sys.exit("`mrt` is not on PATH. Activate the magenta-rt venv first.")
+    if args.real or args.serve:
+        if args.real:
+            print(f"\n== real {args.model}")
+        run_sandbox("3.0.0, new install", args)
+    else:
+        for layout in LAYOUTS:
+            print(f"\n== fake mrt, laid out like {layout}")
+            args.model = "mrt2_small"
+            run_sandbox(layout, args)
+        print("\n== fake Stable Audio")
+        args.model = "sa3_small"
+        run_sandbox("3.0.0, new install", args)
     if not args.serve:
         print("\n" + (f"{failures} check(s) failed" if failures else "All checks passed")
-              + (" (real mrt)" if args.real else " (fake mrt)"))
+              + (" (real model)" if args.real else " (fake models)"))
     sys.exit(bool(failures))
+
+
+def real_sa3():
+    p = Path(os.environ.get("LOOP_LAB_SA3") or "~/stable-audio-3/optimized/mlx/sa3").expanduser().absolute()
+    return p / "sa3" if p.is_dir() else p
+
+
+def without(command, path):
+    """PATH minus any folder holding `command`, so the user's own copy is never run."""
+    return os.pathsep.join(d for d in path.split(os.pathsep) if not (Path(d) / command).exists())
 
 
 def run_sandbox(layout, args):
@@ -235,18 +311,33 @@ def run_sandbox(layout, args):
         lib.mkdir(parents=True)
         (lib / "manifest.json").write_text('{"clips": []}')
     # The app must find these folders by itself, so its own overrides are cleared.
-    env = {k: v for k, v in os.environ.items() if k not in ("LOOP_LAB_MAGENTA_HOME", "MAGENTA_HOME")}
+    env = {k: v for k, v in os.environ.items() if k not in ("LOOP_LAB_MAGENTA_HOME", "MAGENTA_HOME", "LOOP_LAB_SA3")}
     env.update(HOME=str(box / "home"), LOOP_LAB_KEEPERS=str(box / "keepers"),
                VERIFY_OUTPUTS=str(outputs), VERIFY_NAME=name,
-               PATH=f"{box / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    if args.real:
-        env.update(VERIFY_REAL_MRT=shutil.which("mrt"), VERIFY_REAL_HOME=str(Path.home()))
-        if "MAGENTA_HOME" in os.environ:
-            env["VERIFY_REAL_MAGENTA_HOME"] = os.environ["MAGENTA_HOME"]
-    (box / "bin/mrt.py").write_text(REAL_MRT if args.real else FAKE_MRT)
-    shim = box / "bin/mrt"
-    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{box}/bin/mrt.py" "$@"\n')
-    shim.chmod(0o755)
+               VERIFY_SA3_LOG=str(box / "sa3.log"),
+               PATH=f"{box / 'bin'}{os.pathsep}{without('mrt', os.environ['PATH'])}")
+    def shim(path, lines):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + lines + "\n")
+        path.chmod(0o755)
+
+    use_sa3 = args.serve or args.model.startswith("sa3")
+    use_mrt = args.serve or not use_sa3
+    if use_mrt:
+        if args.real:
+            env.update(VERIFY_REAL_MRT=shutil.which("mrt"), VERIFY_REAL_HOME=str(Path.home()))
+            if "MAGENTA_HOME" in os.environ:
+                env["VERIFY_REAL_MAGENTA_HOME"] = os.environ["MAGENTA_HOME"]
+        (box / "bin/mrt.py").write_text(REAL_MRT if args.real else FAKE_MRT)
+        shim(box / "bin/mrt", f'exec "{sys.executable}" "{box}/bin/mrt.py" "$@"')
+    if use_sa3:
+        mlx = box / "home/stable-audio-3/optimized/mlx"
+        (mlx / ".venv").mkdir(parents=True)
+        if args.real:   # real HOME, so it finds its downloaded models
+            shim(mlx / "sa3", f'HOME="{Path.home()}" exec "{real_sa3()}" "$@"')
+        else:
+            (mlx / "sa3.py").write_text(FAKE_SA3)
+            shim(mlx / "sa3", f'exec "{sys.executable}" "{mlx}/sa3.py" "$@"')
 
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

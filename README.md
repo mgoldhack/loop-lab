@@ -1,14 +1,16 @@
 # Loop Lab
 
 A small local web interface for generating and curating short audio loops with
+[Stable Audio 3](https://github.com/Stability-AI/stable-audio-3) or
 [Magenta RealTime 2](https://github.com/magenta/magenta-realtime) on Apple
 Silicon. Type a prompt, pull a few faders, get a batch of variations you can
 audition, save the good ones, and bin the rest — without touching the command
 line each time.
 
-> **Unofficial.** This is a third-party front-end. It runs Google's `mrt`
-> command under the hood; it does not include or modify Magenta itself. You
-> install magenta-rt separately (see below). Not affiliated with Google.
+> **Unofficial.** This is a third-party front-end. It runs Google's `mrt` and
+> Stability AI's `sa3` commands under the hood; it does not include or modify
+> either. You install them separately (see below). Not affiliated with Google
+> or Stability AI.
 
 ## Demo
 
@@ -23,10 +25,12 @@ list of generated loops with waveforms.](docs/screenshot.png)](https://www.youtu
 ## What it does
 
 - **Prompt → a batch of loops.** One text prompt generates several clips at
-  once, each at a slightly different temperature so they actually differ
-  (the model uses a fixed seed, so identical settings would otherwise produce
-  identical audio).
-- **Four faders, real units.** Outputs (clip count), Length (seconds),
+  once. Stable Audio gives each clip its own seed; Magenta uses a fixed seed, so
+  each clip gets a slightly different temperature instead.
+- **Tempo and bars (Stable Audio).** Set a BPM and a number of bars, and each
+  clip is cut to exactly that length in 4/4. Untick BPM for free-time textures.
+- **Leave out (Stable Audio).** Name sounds to steer away from.
+- **Faders in real units (Magenta).** Outputs (clip count), Length (seconds),
   Randomness (sampling temperature), Complexity (top-k).
 - **Audition in the browser.** Looping playback with a waveform and playhead.
   Drag across a clip's waveform to select part of it and loop just that region.
@@ -46,15 +50,41 @@ that region, and Save writes only that slice.](docs/crop-region.png)
 
 ## Requirements
 
-- An **Apple Silicon Mac** (M1 or later). Magenta RealTime's MLX backend does
-  not run on Intel.
+- An **Apple Silicon Mac** (M1 or later). Neither model's MLX version runs on
+  Intel.
 - **Python 3.12**.
+- At least one of the two models. The menu shows which are installed.
+- **[Stable Audio 3](https://github.com/Stability-AI/stable-audio-3)**, its MLX
+  version (steps below), and/or
 - **[magenta-rt](https://github.com/magenta/magenta-realtime) installed**, with
   its models downloaded (steps below). Loop Lab supports 2.0.3 and 3.0.0.
 
 ## Setup
 
-### 1. Install magenta-rt and its models
+### 1a. Install Stable Audio 3
+
+In your home folder, so Loop Lab can find it:
+
+```bash
+cd ~
+git clone --depth 1 https://github.com/Stability-AI/stable-audio-3
+cd stable-audio-3/optimized/mlx
+./install.sh
+```
+
+The installer asks which models to download: `sm-music` is Small and `medium` is
+Medium. It keeps its own Python environment, separate from Magenta's. Check it
+works on its own before going further:
+
+```bash
+./sa3 --prompt "techno drum loop 120 BPM" --dit sm-music --decoder same-s --seconds 8 --play
+```
+
+The models have their own licence, the
+[Stability AI Community License](https://stability.ai/license). Check its terms
+before commercial use.
+
+### 1b. Install magenta-rt and its models
 
 Loop Lab does not bundle Magenta — install it first, following the
 [official instructions](https://github.com/magenta/magenta-realtime). In short:
@@ -75,7 +105,8 @@ mrt mlx generate --prompt "techno drum loop" --duration 4.0 --model=mrt2_small
 
 ### 2. Install Loop Lab's dependencies
 
-In the **same activated environment** (so `mrt` is on PATH):
+If you use Magenta, do this in the **same activated environment** (so `mrt` is on
+PATH). Otherwise any Python 3.12 environment will do:
 
 ```bash
 pip install -r requirements.txt
@@ -99,6 +130,7 @@ All optional, set as environment variables:
 | Variable                | Default                                  | Purpose                                  |
 | ----------------------- | ---------------------------------------- | ---------------------------------------- |
 | `LOOP_LAB_MAGENTA_HOME` | Found under `~/Documents/Magenta`        | The magenta-rt folder that holds your loop library |
+| `LOOP_LAB_SA3`          | `~/stable-audio-3/optimized/mlx/sa3`     | Stable Audio 3's `sa3` command           |
 | `LOOP_LAB_KEEPERS`      | `~/Music/Loop Lab`                       | Where "Save selected" copies loops       |
 | `LOOP_LAB_PORT`         | `8765`                                   | Server port                              |
 
@@ -119,10 +151,12 @@ LOOP_LAB_KEEPERS="$HOME/Dropbox/Loops" python loop_lab.py
 
 ## Notes & limitations
 
-- macOS only (the Trash routing and the MLX backend are both Mac-specific).
+- macOS only (the Trash routing and the MLX backends are both Mac-specific).
+- BPM is part of the prompt, so Stable Audio usually follows it but isn't locked
+  to a click. The clip length is exact; the playing inside it may drift.
 - `mrt2_small` runs in real-time on any Apple Silicon; `mrt2_base` is higher
   quality but only runs offline on base chips — fine for batch loop rendering.
-- The four faders are deliberately simple mappings onto the two sampling
+- The Magenta faders are deliberately simple mappings onto the two sampling
   controls the CLI exposes (`--temperature`, `--top-k`) plus count and duration.
   Tweak the ranges in `map_settings()` if they don't suit your material.
 - The in-app region loop uses an audio-element seek at the loop point, so there
@@ -132,4 +166,6 @@ LOOP_LAB_KEEPERS="$HOME/Dropbox/Loops" python loop_lab.py
 ## Licence
 
 MIT — see [LICENSE](LICENSE). Magenta RealTime is Google's and is covered by
-its own (Apache 2.0) licence; this project only calls its CLI.
+its own (Apache 2.0) licence. Stable Audio 3 is Stability AI's: its code is MIT
+and its models use the Stability AI Community License. This project only calls
+their command-line tools.
