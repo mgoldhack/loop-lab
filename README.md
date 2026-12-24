@@ -50,7 +50,7 @@ that region, and Save writes only that slice.](docs/crop-region.png)
   not run on Intel.
 - **Python 3.12**.
 - **[magenta-rt](https://github.com/magenta/magenta-realtime) installed**, with
-  its models downloaded (steps below).
+  its models downloaded (steps below). Loop Lab supports 2.0.3 and 3.0.0.
 
 ## Setup
 
@@ -98,7 +98,7 @@ All optional, set as environment variables:
 
 | Variable                | Default                                  | Purpose                                  |
 | ----------------------- | ---------------------------------------- | ---------------------------------------- |
-| `LOOP_LAB_MAGENTA_HOME` | `~/Documents/Magenta/magenta-rt-v2`      | Your magenta-rt install (where models live) |
+| `LOOP_LAB_MAGENTA_HOME` | Found under `~/Documents/Magenta`        | The magenta-rt folder that holds your loop library |
 | `LOOP_LAB_KEEPERS`      | `~/Music/Loop Lab`                       | Where "Save selected" copies loops       |
 | `LOOP_LAB_PORT`         | `8765`                                   | Server port                              |
 
@@ -110,7 +110,9 @@ LOOP_LAB_KEEPERS="$HOME/Dropbox/Loops" python loop_lab.py
 
 ## How clips are stored
 
-- Generated clips live in `<magenta-home>/outputs/loop-lab/`.
+- Generated clips live in `<magenta-home>/outputs/loop-lab/`. magenta-rt 3 uses
+  a `magenta-rt-v3` folder instead of `magenta-rt-v2`; if you already have a
+  library in the old one, Loop Lab keeps using it.
 - **Save** copies selected clips to your keepers folder (the originals stay).
 - **Delete (✕)** sends a clip to the macOS Trash — recoverable in Finder until
   you empty it.
